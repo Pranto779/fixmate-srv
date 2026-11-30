@@ -82,7 +82,8 @@ export async function connectToMongoDB() {
     console.log("You successfully connected to MongoDB!");
     return client;
   } catch (err) {
-    console.dir(err);
+    console.error(err);
+    throw err 
   }
 }
 
@@ -1130,8 +1131,10 @@ app.get("/admin/payments", verifyToken, verifyAdmin, async (req, res) => {
   }
 });
 
-// web hook
+
 
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
 });
+
+export default app
