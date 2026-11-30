@@ -1,8 +1,9 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
-import jwt from "jsonwebtoken";
 import Stripe from "stripe";
+import { MongoClient, ObjectId } from "mongodb";
+
 import {
   verifyToken,
   verifyCustomer,
@@ -10,11 +11,248 @@ import {
   verifyAdmin,
 } from "./middleware/auth.js";
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
-
 const app = express();
 
 app.use(cors());
+
+const PORT = process.env.PORT || 8000;
+
+// ==========================================
+// ENVIRONMENT VALIDATION
+// ==========================================
+
+if (!process.env.MONGODB_URI) {
+  throw new Error("MONGODB_URI is missing");
+}
+
+if (!process.env.STRIPE_SECRET_KEY) {
+  throw new Error("STRIPE_SECRET_KEY is missing");
+}
+
+if (!process.env.STRIPE_WEBHOOK_SECRET) {
+  throw new Error("STRIPE_WEBHOOK_SECRET is missing");
+}
+
+// ==========================================
+// STRIPE CONFIGURATION
+// ==========================================
+
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+
+// ==========================================
+// MONGODB CONNECTION
+// ==========================================
+
+const client = new MongoClient(process.env.MONGODB_URI);
+
+export async function connectToMongoDB() {
+  try {
+    await client.connect();
+
+    console.log("You successfully connected to MongoDB!");
+
+    return client;
+  } catch (error) {
+    console.error("MongoDB Connection Error:", error);
+    throw error;
+  }
+}
+
+const mongo_client = await connectToMongoDB();
+
+const db = mongo_client.db("FIXMATE");
+
+const servicesCollection = db.collection("services");
+const bookingsCollection = db.collection("bookings");
+const user = db.collection("user");
+
+// ==========================================
+// VERIFY CURRENT USER
+// ==========================================
+
+const verifyCurrentUser = async (req, res, next) => {
+  try {
+    if (!req.user?.id || !ObjectId.isValid(req.user.id)) {
+      return res.status(401).send({
+        message: "Invalid user token",
+      });
+    }
+
+    const currentUser = await user.findOne({
+      _id: new ObjectId(req.user.id),
+    });
+
+    if (!currentUser) {
+      return res.status(401).send({
+        message: "User account not found",
+      });
+    }
+
+    if (currentUser.email !== req.user.email) {
+      return res.status(401).send({
+        message: "Invalid user authentication",
+      });
+    }
+
+    const allowedRoles = ["admin", "customer", "technician"];
+
+    if (!allowedRoles.includes(currentUser.role)) {
+      return res.status(403).send({
+        message: "Invalid user role",
+      });
+    }
+
+    req.user.id = currentUser._id.toString();
+    req.user.email = currentUser.email;
+    req.user.role = currentUser.role;
+
+    next();
+  } catch (error) {
+    console.error("Current User Verification Error:", error);
+
+    return res.status(500).send({
+      message: "Failed to verify current user",
+    });
+  }
+};
+
+// ==========================================
+// SERVICE UPDATE ALLOWED FIELDS
+// ==========================================
+
+const allowedServiceFields = [
+  "title",
+  "category",
+  "image",
+  "description",
+  "basePrice",
+  "estimatedDuration",
+  "serviceArea",
+  "serviceMode",
+  "technicianName",
+  "isAvailable",
+];
+
+// ==========================================
+// FULFILL STRIPE PAYMENT
+// ==========================================
+
+const fulfillPayment = async (session) => {
+  if (
+    !session ||
+    session.mode !== "payment" ||
+    session.payment_status !== "paid"
+  ) {
+    throw new Error("Invalid or unpaid Stripe session");
+  }
+
+  const bookingId = session.metadata?.bookingId;
+  const customerEmail = session.metadata?.customerEmail;
+
+  if (!bookingId || !ObjectId.isValid(bookingId)) {
+    throw new Error("Invalid booking ID");
+  }
+
+  if (!customerEmail) {
+    throw new Error("Missing customer email");
+  }
+
+  const bookingObjectId = new ObjectId(bookingId);
+
+  const booking = await bookingsCollection.findOne({
+    _id: bookingObjectId,
+  });
+
+  if (!booking) {
+    throw new Error("Booking not found");
+  }
+
+  if (booking.customerEmail !== customerEmail) {
+    throw new Error("Payment customer mismatch");
+  }
+
+  if (booking.status !== "completed") {
+    throw new Error("Booking is not completed");
+  }
+
+  if (
+    booking.paymentStatus !== "unpaid" &&
+    booking.paymentStatus !== "paid"
+  ) {
+    throw new Error("Invalid booking payment status");
+  }
+
+  if (
+    typeof booking.finalAmount !== "number" ||
+    !Number.isFinite(booking.finalAmount) ||
+    booking.finalAmount <= 0
+  ) {
+    throw new Error("Invalid booking amount");
+  }
+
+  const expectedAmount = Math.round(booking.finalAmount * 100);
+
+  if (
+    session.currency !== "usd" ||
+    session.amount_total !== expectedAmount
+  ) {
+    throw new Error("Stripe payment amount mismatch");
+  }
+
+  const paymentIntent =
+    typeof session.payment_intent === "string"
+      ? session.payment_intent
+      : session.payment_intent?.id || null;
+
+  // Already paid: allow only the same Stripe session.
+  if (booking.paymentStatus === "paid") {
+    if (booking.stripeSessionId === session.id) {
+      return;
+    }
+
+    throw new Error("This booking has already been paid");
+  }
+
+  const result = await bookingsCollection.updateOne(
+    {
+      _id: bookingObjectId,
+      customerEmail,
+      status: "completed",
+      paymentStatus: "unpaid",
+      finalAmount: booking.finalAmount,
+    },
+    {
+      $set: {
+        paymentStatus: "paid",
+        stripeSessionId: session.id,
+        paymentIntentId: paymentIntent,
+        paidAt: new Date(),
+      },
+      $unset: {
+        checkoutSessionId: "",
+      },
+    }
+  );
+
+  if (result.modifiedCount === 0) {
+    const updatedBooking = await bookingsCollection.findOne({
+      _id: bookingObjectId,
+    });
+
+    if (
+      !updatedBooking ||
+      updatedBooking.paymentStatus !== "paid" ||
+      updatedBooking.stripeSessionId !== session.id
+    ) {
+      throw new Error("Failed to update payment status");
+    }
+  }
+};
+
+// ==========================================
+// STRIPE WEBHOOK
+// IMPORTANT: KEEP BEFORE JSON AND GLOBAL AUTH
+// ==========================================
 
 app.post(
   "/webhooks/stripe",
@@ -68,372 +306,528 @@ app.post(
   }
 );
 
+// ==========================================
+// JSON MIDDLEWARE
+// ==========================================
+
 app.use(express.json());
 
-const PORT = process.env.PORT || 8000;
+// ==========================================
+// GLOBAL AUTHENTICATION
+// ALL API REQUIRE LOGIN
+// ==========================================
 
-import { MongoClient, ObjectId } from "mongodb";
+app.use(verifyToken, verifyCurrentUser);
 
-const client = new MongoClient(process.env.MONGODB_URI);
-
-export async function connectToMongoDB() {
-  try {
-    await client.connect();
-    console.log("You successfully connected to MongoDB!");
-    return client;
-  } catch (err) {
-    console.error(err);
-    throw err 
-  }
-}
-
-const mongo_client = await connectToMongoDB();
-const db = mongo_client.db("FIXMATE");
-
-const servicesCollection = db.collection("services");
-const bookingsCollection = db.collection("bookings");
-const user = db.collection("user");
-
-const fulfillPayment = async (session) => {
-  const bookingId = session.metadata.bookingId;
-
-  if (!bookingId || !ObjectId.isValid(bookingId)) {
-    throw new Error("Invalid booking ID");
-  }
-
-  const result = await bookingsCollection.updateOne(
-    {
-      _id: new ObjectId(bookingId),
-      paymentStatus: "unpaid",
-    },
-    {
-      $set: {
-        paymentStatus: "paid",
-        stripeSessionId: session.id,
-        paymentIntentId: session.payment_intent,
-        paidAt: new Date(),
-      },
-    }
-  );
-
-  if (result.matchedCount === 0) {
-    const booking = await bookingsCollection.findOne({
-      _id: new ObjectId(bookingId),
-    });
-
-    if (!booking) {
-      throw new Error("Booking not found");
-    }
-
-    if (booking.paymentStatus !== "paid") {
-      throw new Error("Failed to update payment status");
-    }
-  }
-};
+// ==========================================
+// HOME
+// ==========================================
 
 app.get("/", (req, res) => {
   res.send("FixMate Server is running successfully");
 });
 
-app.get("/user", verifyToken, verifyAdmin, async (req, res) => {
-  const result = await user
-    .find()
-    .sort({ _id: -1 })
-    .toArray();
+// ==========================================
+// GET ALL USERS
+// ==========================================
 
-  res.send(result);
-});
+app.get(
+  "/user",
+  verifyToken,
+  verifyCurrentUser,
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const result = await user
+        .find()
+        .sort({ _id: -1 })
+        .toArray();
 
-app.patch("/user/:id", verifyToken, verifyAdmin, async (req, res) => {
+      res.send(result);
+    } catch (error) {
+      console.error("Get Users Error:", error);
+
+      res.status(500).send({
+        message: "Failed to get users",
+      });
+    }
+  }
+);
+
+// ==========================================
+// UPDATE USER ROLE
+// ==========================================
+
+app.patch(
+  "/user/:id",
+  verifyToken,
+  verifyCurrentUser,
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { role } = req.body;
+
+      const allowedRoles = ["admin", "customer", "technician"];
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          message: "Invalid user ID",
+        });
+      }
+
+      if (!allowedRoles.includes(role)) {
+        return res.status(400).send({
+          message: "Invalid role",
+        });
+      }
+
+      if (id === req.user.id) {
+        return res.status(400).send({
+          message: "You cannot change your own role",
+        });
+      }
+
+      const result = await user.updateOne(
+        {
+          _id: new ObjectId(id),
+        },
+        {
+          $set: {
+            role,
+          },
+        }
+      );
+
+      if (result.matchedCount === 0) {
+        return res.status(404).send({
+          message: "User not found",
+        });
+      }
+
+      res.send({
+        success: true,
+        message: "User role updated successfully",
+      });
+    } catch (error) {
+      console.error("Update Role Error:", error);
+
+      res.status(500).send({
+        message: "Failed to update role",
+      });
+    }
+  }
+);
+
+// ==========================================
+// DELETE USER
+// ==========================================
+
+app.delete(
+  "/users/:id",
+  verifyToken,
+  verifyCurrentUser,
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid user ID",
+        });
+      }
+
+      if (id === req.user.id) {
+        return res.status(400).send({
+          success: false,
+          message: "You cannot delete your own account",
+        });
+      }
+
+      const result = await user.deleteOne({
+        _id: new ObjectId(id),
+      });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).send({
+          success: false,
+          message: "User not found",
+        });
+      }
+
+      res.send({
+        success: true,
+        message: "User deleted successfully",
+      });
+    } catch (error) {
+      console.error("Delete User Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to delete user",
+      });
+    }
+  }
+);
+
+// ==========================================
+// CREATE SERVICE
+// ==========================================
+
+app.post(
+  "/services",
+  verifyToken,
+  verifyCurrentUser,
+  verifyTechnician,
+  async (req, res) => {
+    try {
+      const serviceData = { ...req.body };
+
+      delete serviceData._id;
+      delete serviceData.technicianEmail;
+      delete serviceData.approvalStatus;
+      delete serviceData.pendingUpdates;
+      delete serviceData.hasPendingUpdate;
+      delete serviceData.createdAt;
+      delete serviceData.updatedAt;
+
+      const query = {
+        ...serviceData,
+        technicianEmail: req.user.email,
+        approvalStatus: "pending",
+        hasPendingUpdate: false,
+        createdAt: new Date(),
+      };
+
+      const result = await servicesCollection.insertOne(query);
+
+      res.status(201).send({
+        success: true,
+        message: "Service submitted for admin approval",
+        insertedId: result.insertedId,
+      });
+    } catch (error) {
+      console.error("Create Service Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to create service",
+      });
+    }
+  }
+);
+
+// ==========================================
+// UPDATE SERVICE APPROVAL STATUS
+// ==========================================
+
+app.patch(
+  "/service-status/:id",
+  verifyToken,
+  verifyCurrentUser,
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { approvalStatus } = req.body;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid service ID",
+        });
+      }
+
+      if (!["accepted", "cancelled"].includes(approvalStatus)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid approval status",
+        });
+      }
+
+      const result = await servicesCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+        },
+        {
+          $set: {
+            approvalStatus,
+          },
+        }
+      );
+
+      if (result.matchedCount === 0) {
+        return res.status(404).send({
+          success: false,
+          message: "Service not found",
+        });
+      }
+
+      res.send({
+        success: true,
+        message: "Service approval status updated successfully",
+      });
+    } catch (error) {
+      console.error("Service Status Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to update service status",
+      });
+    }
+  }
+);
+
+// ==========================================
+// GET TECHNICIAN SERVICES
+// ==========================================
+
+app.get(
+  "/services/:email",
+  verifyToken,
+  verifyCurrentUser,
+  verifyTechnician,
+  async (req, res) => {
+    try {
+      const result = await servicesCollection
+        .find({
+          technicianEmail: req.user.email,
+        })
+        .toArray();
+
+      res.send(result);
+    } catch (error) {
+      console.error("Get Technician Services Error:", error);
+
+      res.status(500).send({
+        message: "Failed to get services",
+      });
+    }
+  }
+);
+
+// ==========================================
+// GET SINGLE SERVICE
+// ==========================================
+
+app.get("/service/:id", async (req, res) => {
   try {
-    const id = req.params.id;
-    const { role } = req.body;
-
-    const allowedRoles = ["admin", "customer", "technician"];
+    const { id } = req.params;
 
     if (!ObjectId.isValid(id)) {
-      return res.status(400).send({ message: "Invalid user ID" });
+      return res.status(400).send({
+        message: "Invalid service ID",
+      });
     }
 
-    if (!allowedRoles.includes(role)) {
-      return res.status(400).send({ message: "Invalid role" });
+    const result = await servicesCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!result) {
+      return res.status(404).send({
+        message: "Service not found",
+      });
     }
-
-    const query = { _id: new ObjectId(id) };
-
-    const updateDoc = {
-      $set: {
-        role: role,
-      },
-    };
-
-    const result = await user.updateOne(query, updateDoc);
 
     res.send(result);
   } catch (error) {
-    res.status(500).send({ message: "Failed to update role" });
-  }
-});
-
-app.delete("/users/:id", verifyToken, verifyAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-
-    const result = await user.deleteOne({
-      _id: new ObjectId(id),
-    });
-
-    if (result.deletedCount === 0) {
-      return res.status(404).send({
-        message: "User not found",
-      });
-    }
-
-    res.send({
-      success: true,
-      message: "User deleted successfully",
-    });
-  } catch (error) {
-    console.error("Delete user error:", error);
+    console.error("Get Service Error:", error);
 
     res.status(500).send({
-      success: false,
-      message: "Failed to delete user",
+      message: "Failed to get service",
     });
   }
 });
 
-// http://localhost:8000/services
-app.post("/services", verifyToken, verifyTechnician, async (req, res) => {
-  const query = {
-    ...req.body,
-    technicianEmail: req.user.email,
-  };
-  const result = await servicesCollection.insertOne(query);
-  res.send(result);
-});
+// ==========================================
+// DELETE SERVICE
+// ==========================================
 
-// Update Service Status new
-// Update Service Approval Status
-app.patch("/service-status/:id", verifyToken, verifyAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { approvalStatus } = req.body;
+app.delete(
+  "/serviceDelete/:id",
+  verifyToken,
+  verifyCurrentUser,
+  verifyTechnician,
+  async (req, res) => {
+    try {
+      const { id } = req.params;
 
-    console.log("Service ID:", id);
-    console.log("Approval Status:", approvalStatus);
-
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({
-        success: false,
-        message: "Invalid service ID",
-      });
-    }
-
-    if (!["accepted", "cancelled"].includes(approvalStatus)) {
-      return res.status(400).send({
-        success: false,
-        message: "Invalid approval status",
-      });
-    }
-
-    const result = await servicesCollection.updateOne(
-      { _id: new ObjectId(id) },
-      {
-        $set: {
-          approvalStatus: approvalStatus,
-        },
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          message: "Invalid service ID",
+        });
       }
-    );
 
-    if (result.matchedCount === 0) {
-      return res.status(404).send({
-        success: false,
-        message: "Service not found",
+      const existingService = await servicesCollection.findOne({
+        _id: new ObjectId(id),
       });
-    }
 
-    res.send({
-      success: true,
-      message: "Service approval status updated successfully",
-    });
-  } catch (error) {
-    console.error("Service Status Error:", error);
-
-    res.status(500).send({
-      success: false,
-      message: error.message,
-    });
-  }
-});
-
-app.get("/services/:email", verifyToken, verifyTechnician, async (req, res) => {
-  const email = req.user.email;
-
-  const query = { technicianEmail: email };
-
-  const result = await servicesCollection.find(query).toArray();
-
-  res.send(result);
-});
-
-app.get("/service/:id", async (req, res) => {
-  const id = req.params.id;
-  const query = { _id: new ObjectId(id) };
-  const result = await servicesCollection.findOne(query);
-  res.send(result);
-});
-
-app.delete("/serviceDelete/:id", verifyToken, verifyTechnician, async (req, res) => {
-  try {
-    const { id } = req.params;
-
-    console.log("Received Service ID:", id);
-
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({
-        message: "Invalid service ID",
-      });
-    }
-
-    // Verify technician owns this service
-    const existingService = await servicesCollection.findOne({
-      _id: new ObjectId(id),
-    });
-
-    if (!existingService) {
-      return res.status(404).send({
-        message: "Service not found",
-      });
-    }
-
-    if (existingService.technicianEmail !== req.user.email) {
-      return res.status(403).send({
-        message: "Forbidden. You can only delete your own services.",
-      });
-    }
-
-    const result = await servicesCollection.deleteOne({
-      _id: new ObjectId(id),
-    });
-
-    console.log("Delete Result:", result);
-
-    if (result.deletedCount === 0) {
-      return res.status(404).send({
-        message: "Service not found",
-      });
-    }
-
-    res.send({
-      success: true,
-      message: "Service deleted successfully",
-      deletedCount: result.deletedCount,
-    });
-  } catch (error) {
-    console.error("Delete Error:", error);
-
-    res.status(500).send({
-      message: "Internal server error",
-    });
-  }
-});
-
-// Technician Update Service - Send for Admin Approval
-app.patch("/service/:id", verifyToken, verifyTechnician, async (req, res) => {
-  try {
-    const { id } = req.params;
-
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({
-        success: false,
-        message: "Invalid service ID",
-      });
-    }
-
-    // Verify technician owns this service
-    const existingService = await servicesCollection.findOne({
-      _id: new ObjectId(id),
-    });
-
-    if (!existingService) {
-      return res.status(404).send({
-        success: false,
-        message: "Service not found",
-      });
-    }
-
-    if (existingService.technicianEmail !== req.user.email) {
-      return res.status(403).send({
-        success: false,
-        message: "Forbidden. You can only update your own services.",
-      });
-    }
-
-    const updatedService = { ...req.body };
-
-    // Protected fields remove
-    delete updatedService._id;
-    delete updatedService.approvalStatus;
-    delete updatedService.pendingUpdates;
-    delete updatedService.hasPendingUpdate;
-
-    const result = await servicesCollection.updateOne(
-      { _id: new ObjectId(id) },
-      {
-        $set: {
-          pendingUpdates: updatedService,
-          hasPendingUpdate: true,
-          updatedAt: new Date(),
-        },
+      if (!existingService) {
+        return res.status(404).send({
+          message: "Service not found",
+        });
       }
-    );
 
-    if (result.matchedCount === 0) {
-      return res.status(404).send({
-        success: false,
-        message: "Service not found",
+      if (existingService.technicianEmail !== req.user.email) {
+        return res.status(403).send({
+          message: "You can only delete your own services",
+        });
+      }
+
+      const result = await servicesCollection.deleteOne({
+        _id: new ObjectId(id),
+        technicianEmail: req.user.email,
+      });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).send({
+          message: "Service not found",
+        });
+      }
+
+      res.send({
+        success: true,
+        message: "Service deleted successfully",
+        deletedCount: result.deletedCount,
+      });
+    } catch (error) {
+      console.error("Delete Service Error:", error);
+
+      res.status(500).send({
+        message: "Failed to delete service",
       });
     }
-
-    res.send({
-      success: true,
-      message: "Service update submitted for admin approval",
-    });
-  } catch (error) {
-    console.error("Service Update Error:", error);
-
-    res.status(500).send({
-      success: false,
-      message: "Failed to submit service update",
-    });
   }
-});
+);
 
-// Get All Public Services with Server-side Search, Filter and Sorting
+// ==========================================
+// TECHNICIAN UPDATE SERVICE
+// SEND FOR ADMIN APPROVAL
+// ==========================================
+
+app.patch(
+  "/service/:id",
+  verifyToken,
+  verifyCurrentUser,
+  verifyTechnician,
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid service ID",
+        });
+      }
+
+      const existingService = await servicesCollection.findOne({
+        _id: new ObjectId(id),
+      });
+
+      if (!existingService) {
+        return res.status(404).send({
+          success: false,
+          message: "Service not found",
+        });
+      }
+
+      if (existingService.technicianEmail !== req.user.email) {
+        return res.status(403).send({
+          success: false,
+          message: "You can only update your own services",
+        });
+      }
+
+      const updatedService = {};
+
+      allowedServiceFields.forEach((field) => {
+        if (req.body[field] !== undefined) {
+          updatedService[field] = req.body[field];
+        }
+      });
+
+      if (Object.keys(updatedService).length === 0) {
+        return res.status(400).send({
+          success: false,
+          message: "No valid service fields provided",
+        });
+      }
+
+      const result = await servicesCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+          technicianEmail: req.user.email,
+        },
+        {
+          $set: {
+            pendingUpdates: updatedService,
+            hasPendingUpdate: true,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      if (result.matchedCount === 0) {
+        return res.status(404).send({
+          success: false,
+          message: "Service not found",
+        });
+      }
+
+      res.send({
+        success: true,
+        message: "Service update submitted for admin approval",
+      });
+    } catch (error) {
+      console.error("Service Update Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to submit service update",
+      });
+    }
+  }
+);
+
+// ==========================================
+// GET ALL PUBLIC SERVICES
+// SEARCH, FILTER AND SORT
+// ==========================================
+
 app.get("/services", async (req, res) => {
   try {
     const { search, category, serviceMode, sort } = req.query;
 
-    // Only accepted and available services
     const query = {
       approvalStatus: "accepted",
       isAvailable: true,
     };
 
-    // Search by title or category
     if (typeof search === "string" && search.trim()) {
       const safeSearch = search
         .trim()
         .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
       query.$or = [
-        { title: { $regex: safeSearch, $options: "i" } },
-        { category: { $regex: safeSearch, $options: "i" } },
+        {
+          title: {
+            $regex: safeSearch,
+            $options: "i",
+          },
+        },
+        {
+          category: {
+            $regex: safeSearch,
+            $options: "i",
+          },
+        },
       ];
     }
 
-    // Category mapping
     const categoryMap = {
       smartphone: ["Smartphone"],
       "laptop-pc": ["Laptop & PC"],
@@ -444,7 +838,6 @@ app.get("/services", async (req, res) => {
       electrical: ["Electrical"],
     };
 
-    // Category filter
     if (typeof category === "string" && category.trim()) {
       const selectedCategory = categoryMap[category.toLowerCase()];
 
@@ -466,7 +859,6 @@ app.get("/services", async (req, res) => {
       }
     }
 
-    // Service Mode filter
     if (typeof serviceMode === "string" && serviceMode.trim()) {
       const safeMode = serviceMode
         .trim()
@@ -478,18 +870,24 @@ app.get("/services", async (req, res) => {
       };
     }
 
-    // Sorting
     let sortOption = { _id: -1 };
 
     if (sort === "price-asc") {
-      sortOption = { basePrice: 1, _id: -1 };
+      sortOption = {
+        basePrice: 1,
+        _id: -1,
+      };
     } else if (sort === "price-desc") {
-      sortOption = { basePrice: -1, _id: -1 };
+      sortOption = {
+        basePrice: -1,
+        _id: -1,
+      };
     } else if (sort === "newest") {
-      sortOption = { _id: -1 };
+      sortOption = {
+        _id: -1,
+      };
     }
 
-    // MongoDB query
     const result = await servicesCollection
       .find(query)
       .sort(sortOption)
@@ -506,635 +904,902 @@ app.get("/services", async (req, res) => {
   }
 });
 
-// Create Booking - Prevent Duplicate Active Requests
-app.post("/booking", verifyToken, verifyCustomer, async (req, res) => {
-  try {
-    const data = req.body;
+// ==========================================
+// CREATE BOOKING
+// PREVENT DUPLICATE ACTIVE REQUESTS
+// ==========================================
 
-    const { serviceId } = data;
-    const customerEmail = req.user.email;
+app.post(
+  "/booking",
+  verifyToken,
+  verifyCurrentUser,
+  verifyCustomer,
+  async (req, res) => {
+    try {
+      const { serviceId } = req.body;
 
-    // Validate required fields
-    if (!serviceId || !customerEmail) {
-      return res.status(400).send({
+      if (!serviceId || !ObjectId.isValid(serviceId)) {
+        return res.status(400).send({
+          success: false,
+          message: "Valid service ID is required",
+        });
+      }
+
+      const service = await servicesCollection.findOne({
+        _id: new ObjectId(serviceId),
+        approvalStatus: "accepted",
+        isAvailable: true,
+      });
+
+      if (!service) {
+        return res.status(404).send({
+          success: false,
+          message: "Service is not available for booking",
+        });
+      }
+
+      const existingBooking = await bookingsCollection.findOne({
+        serviceId: service._id.toString(),
+        customerEmail: req.user.email,
+        status: {
+          $in: ["requested", "accepted", "in-progress"],
+        },
+      });
+
+      if (existingBooking) {
+        return res.status(409).send({
+          success: false,
+          message: "You already have an active request for this service",
+        });
+      }
+
+      const bookingData = {
+        ...req.body,
+      };
+
+      delete bookingData._id;
+      delete bookingData.technicianEmail;
+      delete bookingData.customerEmail;
+      delete bookingData.status;
+      delete bookingData.approvalStatus;
+      delete bookingData.finalAmount;
+      delete bookingData.paymentStatus;
+      delete bookingData.paidAt;
+      delete bookingData.paymentIntentId;
+      delete bookingData.stripeSessionId;
+      delete bookingData.checkoutSessionId;
+      delete bookingData.createdAt;
+      delete bookingData.updatedAt;
+      delete bookingData.cancelledAt;
+      delete bookingData.serviceTitle;
+      delete bookingData.basePrice;
+
+      const newBooking = {
+        ...bookingData,
+
+        serviceId: service._id.toString(),
+        serviceTitle: service.title,
+        basePrice: service.basePrice,
+
+        technicianEmail: service.technicianEmail,
+        customerEmail: req.user.email,
+
+        status: "requested",
+        paymentStatus: "unpaid",
+
+        createdAt: new Date(),
+      };
+
+      const result = await bookingsCollection.insertOne(newBooking);
+
+      res.status(201).send({
+        success: true,
+        message: "Booking request submitted successfully",
+        insertedId: result.insertedId,
+      });
+    } catch (error) {
+      console.error("Create Booking Error:", error);
+
+      res.status(500).send({
         success: false,
-        message: "Service ID and customer email are required",
+        message: "Failed to create booking",
       });
     }
+  }
+);
 
-    // Check existing active booking
-    const existingBooking = await bookingsCollection.findOne({
-      serviceId: serviceId,
-      customerEmail: customerEmail,
-      status: {
-        $in: ["requested", "accepted", "in-progress"],
-      },
-    });
+// ==========================================
+// GET CUSTOMER BOOKINGS
+// ==========================================
 
-    // Prevent duplicate booking
-    if (existingBooking) {
-      return res.status(409).send({
+app.get(
+  "/booking/:email",
+  verifyToken,
+  verifyCurrentUser,
+  verifyCustomer,
+  async (req, res) => {
+    try {
+      const result = await bookingsCollection
+        .find({
+          customerEmail: req.user.email,
+        })
+        .toArray();
+
+      res.send(result);
+    } catch (error) {
+      console.error("Get Customer Bookings Error:", error);
+
+      res.status(500).send({
+        message: "Failed to get bookings",
+      });
+    }
+  }
+);
+
+// ==========================================
+// GET ALL BOOKINGS - ADMIN
+// ==========================================
+
+app.get(
+  "/booking",
+  verifyToken,
+  verifyCurrentUser,
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const result = await bookingsCollection.find().toArray();
+
+      res.send(result);
+    } catch (error) {
+      console.error("Get All Bookings Error:", error);
+
+      res.status(500).send({
+        message: "Failed to get bookings",
+      });
+    }
+  }
+);
+
+// ==========================================
+// GET TECHNICIAN BOOKINGS
+// ==========================================
+
+app.get(
+  "/technician-bookings/:email",
+  verifyToken,
+  verifyCurrentUser,
+  verifyTechnician,
+  async (req, res) => {
+    try {
+      const result = await bookingsCollection
+        .find({
+          technicianEmail: req.user.email,
+        })
+        .sort({ _id: -1 })
+        .toArray();
+
+      res.send(result);
+    } catch (error) {
+      console.error("Get Technician Bookings Error:", error);
+
+      res.status(500).send({
+        message: "Failed to get technician bookings",
+      });
+    }
+  }
+);
+
+// ==========================================
+// UPDATE BOOKING STATUS
+// ==========================================
+
+app.patch(
+  "/booking-status/:id",
+  verifyToken,
+  verifyCurrentUser,
+  verifyTechnician,
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { status, finalAmount } = req.body;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          message: "Invalid booking ID",
+        });
+      }
+
+      const booking = await bookingsCollection.findOne({
+        _id: new ObjectId(id),
+      });
+
+      if (!booking) {
+        return res.status(404).send({
+          message: "Booking not found",
+        });
+      }
+
+      if (booking.technicianEmail !== req.user.email) {
+        return res.status(403).send({
+          message: "You can only update bookings assigned to you",
+        });
+      }
+
+      if (booking.paymentStatus === "paid") {
+        return res.status(400).send({
+          message: "Paid booking cannot be modified",
+        });
+      }
+
+      const allowedTransitions = {
+        requested: ["accepted", "rejected", "cancelled"],
+        accepted: ["in-progress"],
+        "in-progress": ["completed"],
+      };
+
+      const updateData = {};
+
+      if (status !== undefined) {
+        const allowedStatus = [
+          "requested",
+          "accepted",
+          "rejected",
+          "in-progress",
+          "completed",
+          "cancelled",
+        ];
+
+        if (!allowedStatus.includes(status)) {
+          return res.status(400).send({
+            message: "Invalid status",
+          });
+        }
+
+        const allowedNext = allowedTransitions[booking.status];
+
+        if (!allowedNext || !allowedNext.includes(status)) {
+          return res.status(400).send({
+            message: `Invalid status transition from "${booking.status}" to "${status}"`,
+          });
+        }
+
+        updateData.status = status;
+      }
+
+      if (finalAmount !== undefined && status !== "completed") {
+        return res.status(400).send({
+          message: "Final amount can only be set when completing a job",
+        });
+      }
+
+      if (status === "completed") {
+        const finalAmt =
+          finalAmount !== undefined
+            ? finalAmount
+            : booking.finalAmount > 0
+              ? booking.finalAmount
+              : booking.basePrice;
+
+        if (
+          typeof finalAmt !== "number" ||
+          !Number.isFinite(finalAmt) ||
+          finalAmt <= 0
+        ) {
+          return res.status(400).send({
+            message: "A valid final amount greater than 0 is required",
+          });
+        }
+
+        updateData.finalAmount = finalAmt;
+        updateData.paymentStatus = "unpaid";
+      }
+
+      if (finalAmount !== undefined && status !== "completed") {
+        return res.status(400).send({
+          message: "Invalid final amount update",
+        });
+      }
+
+      if (Object.keys(updateData).length === 0) {
+        return res.status(400).send({
+          message: "Nothing to update",
+        });
+      }
+
+      const result = await bookingsCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+          technicianEmail: req.user.email,
+          status: booking.status,
+          paymentStatus: {
+            $ne: "paid",
+          },
+        },
+        {
+          $set: updateData,
+        }
+      );
+
+      if (result.matchedCount === 0) {
+        return res.status(409).send({
+          message: "Booking was modified. Please refresh and try again",
+        });
+      }
+
+      res.send({
+        success: true,
+        message: "Booking updated successfully",
+      });
+    } catch (error) {
+      console.error("Booking Update Error:", error);
+
+      res.status(500).send({
+        message: "Failed to update booking",
+      });
+    }
+  }
+);
+
+// ==========================================
+// CUSTOMER CANCEL BOOKING
+// ==========================================
+
+app.delete(
+  "/bookingDelete/:id",
+  verifyToken,
+  verifyCurrentUser,
+  verifyCustomer,
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid booking ID",
+        });
+      }
+
+      const result = await bookingsCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+          customerEmail: req.user.email,
+          status: "requested",
+          paymentStatus: {
+            $ne: "paid",
+          },
+        },
+        {
+          $set: {
+            status: "cancelled",
+            cancelledAt: new Date(),
+          },
+        }
+      );
+
+      if (result.matchedCount === 0) {
+        const booking = await bookingsCollection.findOne({
+          _id: new ObjectId(id),
+        });
+
+        if (!booking) {
+          return res.status(404).send({
+            success: false,
+            message: "Booking not found",
+          });
+        }
+
+        if (booking.customerEmail !== req.user.email) {
+          return res.status(403).send({
+            success: false,
+            message: "You can only cancel your own bookings",
+          });
+        }
+
+        return res.status(400).send({
+          success: false,
+          message: "Only requested bookings can be cancelled",
+        });
+      }
+
+      res.send({
+        success: true,
+        message: "Booking cancelled successfully",
+        deletedCount: result.matchedCount,
+      });
+    } catch (error) {
+      console.error("Cancel Booking Error:", error);
+
+      res.status(500).send({
         success: false,
+        message: "Failed to cancel booking",
+      });
+    }
+  }
+);
+
+// ==========================================
+// GET PENDING SERVICE UPDATES
+// ==========================================
+
+app.get(
+  "/pending-service-updates",
+  verifyToken,
+  verifyCurrentUser,
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const result = await servicesCollection
+        .find({
+          hasPendingUpdate: true,
+        })
+        .sort({
+          updatedAt: -1,
+        })
+        .toArray();
+
+      res.send(result);
+    } catch (error) {
+      console.error("Pending Service Updates Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to get pending service updates",
+      });
+    }
+  }
+);
+
+// ==========================================
+// ADMIN REVIEW SERVICE UPDATES
+// ==========================================
+
+app.patch(
+  "/service-update-review/:id",
+  verifyToken,
+  verifyCurrentUser,
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { action } = req.body;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid service ID",
+        });
+      }
+
+      if (!["approve", "reject"].includes(action)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid action",
+        });
+      }
+
+      const service = await servicesCollection.findOne({
+        _id: new ObjectId(id),
+        hasPendingUpdate: true,
+      });
+
+      if (!service) {
+        return res.status(404).send({
+          success: false,
+          message: "Pending update not found",
+        });
+      }
+
+      if (action === "approve") {
+        const safeUpdates = {};
+
+        allowedServiceFields.forEach((field) => {
+          if (service.pendingUpdates?.[field] !== undefined) {
+            safeUpdates[field] = service.pendingUpdates[field];
+          }
+        });
+
+        const result = await servicesCollection.updateOne(
+          {
+            _id: new ObjectId(id),
+            hasPendingUpdate: true,
+            technicianEmail: service.technicianEmail,
+          },
+          {
+            $set: {
+              ...safeUpdates,
+              technicianEmail: service.technicianEmail,
+              hasPendingUpdate: false,
+              approvalStatus: "accepted",
+              updatedAt: new Date(),
+            },
+            $unset: {
+              pendingUpdates: "",
+            },
+          }
+        );
+
+        if (result.matchedCount === 0) {
+          return res.status(409).send({
+            success: false,
+            message: "Service update was already reviewed",
+          });
+        }
+      } else {
+        const result = await servicesCollection.updateOne(
+          {
+            _id: new ObjectId(id),
+            hasPendingUpdate: true,
+          },
+          {
+            $set: {
+              hasPendingUpdate: false,
+            },
+            $unset: {
+              pendingUpdates: "",
+            },
+          }
+        );
+
+        if (result.matchedCount === 0) {
+          return res.status(409).send({
+            success: false,
+            message: "Service update was already reviewed",
+          });
+        }
+      }
+
+      res.send({
+        success: true,
         message:
-          "You already have an active request for this service",
+          action === "approve"
+            ? "Service update approved successfully"
+            : "Service update rejected successfully",
+      });
+    } catch (error) {
+      console.error("Service Review Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to review service update",
       });
     }
-
-    // Create new booking
-    const bookingData = {
-      ...data,
-      status: "requested",
-      createdAt: new Date(),
-    };
-
-    const result = await bookingsCollection.insertOne(bookingData);
-
-    return res.status(201).send({
-      success: true,
-      message: "Booking request submitted successfully",
-      insertedId: result.insertedId,
-    });
-  } catch (error) {
-    console.error("Create Booking Error:", error);
-
-    return res.status(500).send({
-      success: false,
-      message: "Failed to create booking",
-    });
   }
-});
+);
 
-app.get("/booking/:email", verifyToken, verifyCustomer, async (req, res) => {
-  const email = req.user.email;
+// ==========================================
+// CREATE STRIPE CHECKOUT SESSION
+// ==========================================
 
-  const query = {
-    customerEmail: email,
-  };
+app.post(
+  "/create-checkout-session",
+  verifyToken,
+  verifyCurrentUser,
+  verifyCustomer,
+  async (req, res) => {
+    try {
+      const { bookingId } = req.body;
 
-  const result = await bookingsCollection.find(query).toArray();
-
-  res.send(result);
-});
-
-app.get("/booking", verifyToken, verifyAdmin, async (req, res) => {
-  const result = await bookingsCollection.find().toArray();
-  res.send(result);
-});
-
-app.get("/technician-bookings/:email", verifyToken, verifyTechnician, async (req, res) => {
-  try {
-    const email = req.user.email;
-
-    const query = {
-      technicianEmail: email,
-    };
-
-    const result = await bookingsCollection
-      .find(query)
-      .sort({ _id: -1 })
-      .toArray();
-
-    res.send(result);
-  } catch (error) {
-    console.error(error);
-    res.status(500).send({
-      message: "Failed to get technician bookings",
-    });
-  }
-});
-
-app.patch("/booking-status/:id", verifyToken, verifyTechnician, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { status, finalAmount } = req.body;
-
-    const technicianEmail = req.user.email;
-
-    // Find booking and verify ownership
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({
-        message: "Invalid booking ID",
-      });
-    }
-
-    const booking = await bookingsCollection.findOne({
-      _id: new ObjectId(id),
-    });
-
-    if (!booking) {
-      return res.status(404).send({
-        message: "Booking not found",
-      });
-    }
-
-    // Only the technician who owns the booking can update its status
-    if (booking.technicianEmail !== technicianEmail) {
-      return res.status(403).send({
-        message: "Forbidden. You can only update bookings assigned to you.",
-      });
-    }
-
-    const allowedTransitions = {
-      requested: ["accepted", "rejected", "cancelled"],
-      accepted: ["in-progress"],
-      "in-progress": ["completed"],
-    };
-
-    const updateData = {};
-
-    // Status update with transition enforcement
-    if (status !== undefined) {
-      const allowedStatus = [
-        "requested",
-        "pending",
-        "accepted",
-        "rejected",
-        "in-progress",
-        "completed",
-        "cancelled",
-      ];
-
-      if (!allowedStatus.includes(status)) {
+      if (!bookingId || !ObjectId.isValid(bookingId)) {
         return res.status(400).send({
-          message: "Invalid status",
+          message: "Invalid booking ID",
         });
       }
 
-      const currentStatus = booking.status;
-      const allowedNext = allowedTransitions[currentStatus];
+      const bookingObjectId = new ObjectId(bookingId);
 
-      if (!allowedNext || !allowedNext.includes(status)) {
-        return res.status(400).send({
-          message: `Invalid status transition from "${currentStatus}" to "${status}"`,
+      const bookingData = await bookingsCollection.findOne({
+        _id: bookingObjectId,
+      });
+
+      if (!bookingData) {
+        return res.status(404).send({
+          message: "Booking not found",
         });
       }
 
-      updateData.status = status;
-    }
+      if (bookingData.customerEmail !== req.user.email) {
+        return res.status(403).send({
+          message: "You can only pay for your own bookings",
+        });
+      }
 
-    // Final Amount update - required when completing, must be > 0
-    if (finalAmount !== undefined) {
+      if (bookingData.status !== "completed") {
+        return res.status(400).send({
+          message: "Only completed bookings can be paid",
+        });
+      }
+
+      if (bookingData.paymentStatus === "paid") {
+        return res.status(400).send({
+          message: "This booking has already been paid",
+        });
+      }
+
+      if (bookingData.paymentStatus !== "unpaid") {
+        return res.status(400).send({
+          message: "Payment is only allowed for unpaid bookings",
+        });
+      }
+
       if (
-        typeof finalAmount !== "number" ||
-        !Number.isFinite(finalAmount) ||
-        finalAmount <= 0
+        typeof bookingData.finalAmount !== "number" ||
+        !Number.isFinite(bookingData.finalAmount) ||
+        bookingData.finalAmount <= 0
       ) {
         return res.status(400).send({
-          message: "Invalid final amount. Must be greater than 0.",
+          message: "Invalid booking amount",
         });
       }
 
-      updateData.finalAmount = finalAmount;
-    }
+      // Reuse an existing open Checkout Session.
+      if (bookingData.checkoutSessionId) {
+        try {
+          const existingSession =
+            await stripe.checkout.sessions.retrieve(
+              bookingData.checkoutSessionId
+            );
 
-    // When completing a job, finalAmount is required and must be > 0
-    if (status === "completed") {
-      const finalAmt =
-        finalAmount !== undefined ? finalAmount : booking.finalAmount;
-      if (
-        typeof finalAmt !== "number" ||
-        !Number.isFinite(finalAmt) ||
-        finalAmt <= 0
-      ) {
-        return res.status(400).send({
-          message: "A valid finalAmount greater than 0 is required when completing a job.",
-        });
-      }
-      if (finalAmount === undefined && booking.finalAmount <= 0) {
-        updateData.finalAmount = booking.basePrice || 0;
-      }
-    }
+          if (
+            existingSession.status === "open" &&
+            existingSession.url
+          ) {
+            return res.send({
+              url: existingSession.url,
+            });
+          }
 
-    if (Object.keys(updateData).length === 0) {
-      return res.status(400).send({
-        message: "Nothing to update",
-      });
-    }
+          if (existingSession.payment_status === "paid") {
+            await fulfillPayment(existingSession);
 
-    const result = await bookingsCollection.updateOne(
-      { _id: new ObjectId(id) },
-      {
-        $set: updateData,
-      }
-    );
-
-    if (result.matchedCount === 0) {
-      return res.status(404).send({
-        message: "Booking not found",
-      });
-    }
-
-    res.send({
-      success: true,
-      message: "Booking updated successfully",
-      result,
-    });
-  } catch (error) {
-    console.error("Booking Update Error:", error);
-
-    res.status(500).send({
-      message: "Failed to update booking",
-    });
-  }
-});
-
-app.delete("/bookingDelete/:id", verifyToken, verifyCustomer, async (req, res) => {
-  try {
-    const id = req.params.id;
-
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({
-        success: false,
-        message: "Invalid booking ID",
-      });
-    }
-
-    const booking = await bookingsCollection.findOne({
-      _id: new ObjectId(id),
-    });
-
-    if (!booking) {
-      return res.status(404).send({
-        success: false,
-        message: "Booking not found",
-      });
-    }
-
-    // Only the customer who owns the booking can cancel it
-    if (booking.customerEmail !== req.user.email) {
-      return res.status(403).send({
-        success: false,
-        message: "Forbidden. You can only cancel your own bookings.",
-      });
-    }
-
-    // Only requested bookings can be cancelled
-    if (booking.status !== "requested") {
-      return res.status(400).send({
-        success: false,
-        message: "Only requested bookings can be cancelled",
-      });
-    }
-
-    const result = await bookingsCollection.updateOne(
-      { _id: new ObjectId(id) },
-      { $set: { status: "cancelled", cancelledAt: new Date() } }
-    );
-
-    res.status(200).send({
-      success: true,
-      message: "Booking cancelled successfully",
-      deletedCount: result.matchedCount,
-    });
-
-  } catch (error) {
-    console.error(error);
-
-    res.status(500).send({
-      success: false,
-      message: error.message,
-    });
-  }
-});
-
-// Get Services Waiting for Re-Approval
-app.get("/pending-service-updates", verifyToken, verifyAdmin, async (req, res) => {
-  try {
-    const result = await servicesCollection
-      .find({ hasPendingUpdate: true })
-      .sort({ updatedAt: -1 })
-      .toArray();
-
-    res.send(result);
-  } catch (error) {
-    res.status(500).send({
-      success: false,
-      message: "Failed to get pending service updates",
-    });
-  }
-});
-
-// Admin Review Technician Service Updates
-app.patch("/service-update-review/:id", verifyToken, verifyAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { action } = req.body;
-
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).send({
-        success: false,
-        message: "Invalid service ID",
-      });
-    }
-
-    if (!["approve", "reject"].includes(action)) {
-      return res.status(400).send({
-        success: false,
-        message: "Invalid action",
-      });
-    }
-
-    const service = await servicesCollection.findOne({
-      _id: new ObjectId(id),
-      hasPendingUpdate: true,
-    });
-
-    if (!service) {
-      return res.status(404).send({
-        success: false,
-        message: "Pending update not found",
-      });
-    }
-
-    if (action === "approve") {
-      await servicesCollection.updateOne(
-        { _id: new ObjectId(id) },
-        {
-          $set: {
-            ...service.pendingUpdates,
-            hasPendingUpdate: false,
-            approvalStatus: "accepted",
-            updatedAt: new Date(),
-          },
-          $unset: {
-            pendingUpdates: "",
-          },
+            return res.status(400).send({
+              message: "This booking has already been paid",
+            });
+          }
+        } catch (error) {
+          console.error(
+            "Existing Checkout Session Error:",
+            error.message
+          );
         }
-      );
-    } else {
-      await servicesCollection.updateOne(
-        { _id: new ObjectId(id) },
-        {
-          $set: {
-            hasPendingUpdate: false,
+
+        await bookingsCollection.updateOne(
+          {
+            _id: bookingObjectId,
+            paymentStatus: "unpaid",
           },
-          $unset: {
-            pendingUpdates: "",
-          },
-        }
+          {
+            $unset: {
+              checkoutSessionId: "",
+            },
+          }
+        );
+      }
+
+      const stripeAmount = Math.round(
+        bookingData.finalAmount * 100
       );
-    }
 
-    res.send({
-      success: true,
-      message:
-        action === "approve"
-          ? "Service update approved successfully"
-          : "Service update rejected successfully",
-    });
-  } catch (error) {
-    console.error("Service Review Error:", error);
+      const clientUrl = (
+        process.env.CLIENT_URL || "http://localhost:3000"
+      ).replace(/\/$/, "");
 
-    res.status(500).send({
-      success: false,
-      message: "Failed to review service update",
-    });
-  }
-});
+      const session = await stripe.checkout.sessions.create({
+        mode: "payment",
 
-// stripe
+        customer_email: bookingData.customerEmail,
 
-// app.post('/create-checkout-session',async(req,res)=>{
-//   const {bookingId}=req.body
-//   const bookings= await bookingsCollection.findOne({_id:bookingId})
-//   if(!booking){
-//     throw new Error('service not found')
-//   }
-//   const booking={
-//     bookingId:payload.bookingId,
-//     userEmail:payload.userEmail,
-//     status:'panging',
-//     createdAt:new Date()
-//   }
-//   const result=await bookingsCollection.insertOne(booking)
-//   res.send()
-// })
+        metadata: {
+          bookingId: bookingData._id.toString(),
+          customerEmail: bookingData.customerEmail,
+        },
 
-app.post("/create-checkout-session", verifyToken, verifyCustomer, async (req, res) => {
-  try {
-    const { bookingId } = req.body;
+        line_items: [
+          {
+            price_data: {
+              currency: "usd",
 
-    // Check booking ID
-    if (!bookingId) {
-      return res.status(400).send({
-        message: "Booking ID is required",
-      });
-    }
+              product_data: {
+                name: bookingData.serviceTitle || "FixMate Service",
+              },
 
-    // Validate booking ID
-    if (!ObjectId.isValid(bookingId)) {
-      return res.status(400).send({
-        message: "Invalid booking ID",
-      });
-    }
-
-    // Find booking
-    const bookingData = await bookingsCollection.findOne({
-      _id: new ObjectId(bookingId),
-    });
-
-    if (!bookingData) {
-      return res.status(404).send({
-        message: "Booking not found",
-      });
-    }
-
-    // Only the customer who owns the booking can initiate payment
-    if (bookingData.customerEmail !== req.user.email) {
-      return res.status(403).send({
-        message: "Forbidden. You can only pay for your own bookings.",
-      });
-    }
-
-    // Check booking status
-    if (bookingData.status !== "completed") {
-      return res.status(400).send({
-        message: "Only completed bookings can be paid",
-      });
-    }
-
-    // Check payment status
-    if (bookingData.paymentStatus === "paid") {
-      return res.status(400).send({
-        message: "This booking has already been paid",
-      });
-    }
-
-    // Payment allowed only when status === "completed" and paymentStatus === "unpaid"
-    if (bookingData.paymentStatus !== "unpaid") {
-      return res.status(400).send({
-        message: "Payment is only allowed for unpaid bookings.",
-      });
-    }
-
-    // Validate final amount (from DB, never trust frontend)
-    if (
-      typeof bookingData.finalAmount !== "number" ||
-      !Number.isFinite(bookingData.finalAmount) ||
-      bookingData.finalAmount <= 0
-    ) {
-      return res.status(400).send({
-        message: "Invalid booking amount",
-      });
-    }
-
-    // Convert amount into cents
-    const stripeAmount = Math.round(bookingData.finalAmount * 100);
-
-    const clientUrl = (
-      process.env.CLIENT_URL || "http://localhost:3000"
-    ).replace(/\/$/, "");
-
-    // Create Stripe Checkout Session
-    const session = await stripe.checkout.sessions.create({
-      mode: "payment",
-
-      customer_email: bookingData.customerEmail,
-
-      metadata: {
-        bookingId: bookingData._id.toString(),
-        customerEmail: bookingData.customerEmail,
-      },
-
-      line_items: [
-        {
-          price_data: {
-            currency: "usd",
-
-            product_data: {
-              name: bookingData.serviceTitle,
+              unit_amount: stripeAmount,
             },
 
-            unit_amount: stripeAmount,
+            quantity: 1,
           },
+        ],
 
-          quantity: 1,
+        success_url: `${clientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+
+        cancel_url: `${clientUrl}/payment/cancel`,
+      });
+
+      await bookingsCollection.updateOne(
+        {
+          _id: bookingObjectId,
+          customerEmail: req.user.email,
+          status: "completed",
+          paymentStatus: "unpaid",
+          finalAmount: bookingData.finalAmount,
         },
-      ],
+        {
+          $set: {
+            checkoutSessionId: session.id,
+          },
+        }
+      );
 
-      success_url: `${clientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      if (!session.url) {
+        return res.status(500).send({
+          message: "Stripe Checkout URL was not generated",
+        });
+      }
 
-      cancel_url: `${clientUrl}/payment/cancel`,
-    });
+      console.log("Stripe Checkout Session Created:", session.id);
 
-    console.log("Stripe Checkout URL:", session.url);
-    console.log("Stripe Session ID:", session.id);
+      return res.send({
+        url: session.url,
+      });
+    } catch (error) {
+      console.error("Create Checkout Session Error:", error);
 
-    return res.send({
-      url: session.url,
-    });
-  } catch (error) {
-    console.error("Payment error:", error);
-
-    return res.status(500).send({
-      message: "Failed to create checkout session",
-    });
+      return res.status(500).send({
+        message: "Failed to create checkout session",
+      });
+    }
   }
-});
+);
 
-app.get("/verify-session", async (req, res) => {
-  try {
-    const { session_id } = req.query;
+// ==========================================
+// VERIFY STRIPE SESSION
+// ==========================================
 
-    if (!session_id) {
-      return res.status(400).send({
+app.get(
+  "/verify-session",
+  verifyToken,
+  verifyCurrentUser,
+  verifyCustomer,
+  async (req, res) => {
+    try {
+      const { session_id } = req.query;
+
+      if (!session_id || typeof session_id !== "string") {
+        return res.status(400).send({
+          success: false,
+          message: "Session ID is required",
+        });
+      }
+
+      const session = await stripe.checkout.sessions.retrieve(
+        session_id
+      );
+
+      if (
+        session.mode !== "payment" ||
+        session.payment_status !== "paid"
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Payment has not been completed",
+        });
+      }
+
+      const bookingId = session.metadata?.bookingId;
+
+      if (!bookingId || !ObjectId.isValid(bookingId)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid booking ID",
+        });
+      }
+
+      const booking = await bookingsCollection.findOne({
+        _id: new ObjectId(bookingId),
+      });
+
+      if (!booking) {
+        return res.status(404).send({
+          success: false,
+          message: "Booking not found",
+        });
+      }
+
+      if (booking.customerEmail !== req.user.email) {
+        return res.status(403).send({
+          success: false,
+          message: "You cannot access this payment",
+        });
+      }
+
+      if (session.metadata?.customerEmail !== req.user.email) {
+        return res.status(403).send({
+          success: false,
+          message: "Payment customer mismatch",
+        });
+      }
+
+      await fulfillPayment(session);
+
+      const paymentIntent =
+        typeof session.payment_intent === "string"
+          ? session.payment_intent
+          : session.payment_intent?.id || "";
+
+      return res.send({
+        success: true,
+
+        payment: {
+          bookingId: booking._id.toString(),
+          serviceTitle: booking.serviceTitle,
+          customerEmail: booking.customerEmail,
+
+          amount: session.amount_total / 100,
+
+          paymentStatus: "Paid",
+
+          transactionId: paymentIntent || session.id,
+
+          paymentDate: new Date(
+            session.created * 1000
+          ).toISOString(),
+
+          paymentMethod:
+            session.payment_method_types?.join(", ") || "Stripe",
+        },
+      });
+    } catch (error) {
+      console.error("Verify Payment Error:", error);
+
+      res.status(500).send({
         success: false,
-        message: "Session ID is required",
+        message: "Payment verification failed",
       });
     }
-
-    // Retrieve Stripe session
-    const session = await stripe.checkout.sessions.retrieve(
-      session_id
-    );
-
-    // Check payment status
-    if (session.payment_status !== "paid") {
-      return res.status(400).send({
-        success: false,
-        message: "Payment has not been completed",
-      });
-    }
-
-    const bookingId = session.metadata?.bookingId;
-
-    if (!bookingId || !ObjectId.isValid(bookingId)) {
-      return res.status(400).send({
-        success: false,
-        message: "Invalid booking ID",
-      });
-    }
-
-    // Find booking
-    const booking = await bookingsCollection.findOne({
-      _id: new ObjectId(bookingId),
-    });
-
-    if (!booking) {
-      return res.status(404).send({
-        success: false,
-        message: "Booking not found",
-      });
-    }
-
-    // Ensure payment is fulfilled
-    await fulfillPayment(session);
-
-    const paymentIntent =
-      typeof session.payment_intent === "string"
-        ? session.payment_intent
-        : session.payment_intent?.id || "";
-
-    return res.send({
-      success: true,
-      payment: {
-        bookingId: booking._id.toString(),
-        serviceTitle: booking.serviceTitle,
-        customerEmail: booking.customerEmail,
-        amount: session.amount_total / 100,
-        paymentStatus: "Paid",
-        transactionId: paymentIntent || session.id,
-        paymentDate: new Date(
-          session.created * 1000
-        ).toISOString(),
-        paymentMethod: session.payment_method_types?.join(", ") || "Stripe",
-      },
-    });
-  } catch (error) {
-    console.error("Verify Payment Error:", error);
-
-    return res.status(500).send({
-      success: false,
-      message: "Payment verification failed",
-    });
   }
-});
+);
 
-// Admin Payments API
-app.get("/admin/payments", verifyToken, verifyAdmin, async (req, res) => {
-  try {
-    const result = await bookingsCollection
-      .find({ paymentStatus: "paid" })
-      .sort({ paidAt: -1 })
-      .toArray();
+// ==========================================
+// ADMIN PAYMENTS
+// ==========================================
 
-    res.send({
-      success: true,
-      payments: result,
-    });
-  } catch (error) {
-    console.error("Admin Payments Error:", error);
-    res.status(500).send({
-      success: false,
-      message: "Failed to fetch payments",
-    });
+app.get(
+  "/admin/payments",
+  verifyToken,
+  verifyCurrentUser,
+  verifyAdmin,
+  async (req, res) => {
+    try {
+      const result = await bookingsCollection
+        .find({
+          paymentStatus: "paid",
+        })
+        .sort({
+          paidAt: -1,
+        })
+        .toArray();
+
+      res.send({
+        success: true,
+        payments: result,
+      });
+    } catch (error) {
+      console.error("Admin Payments Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to fetch payments",
+      });
+    }
   }
-});
+);
 
-
+// ==========================================
+// START SERVER
+// ==========================================
 
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
 });
 
-export default app
+export default app;
