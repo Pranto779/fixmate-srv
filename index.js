@@ -204,7 +204,6 @@ const fulfillPayment = async (session) => {
       ? session.payment_intent
       : session.payment_intent?.id || null;
 
-  // Already paid: allow only the same Stripe session.
   if (booking.paymentStatus === "paid") {
     if (booking.stripeSessionId === session.id) {
       return;
@@ -251,7 +250,7 @@ const fulfillPayment = async (session) => {
 
 // ==========================================
 // STRIPE WEBHOOK
-// IMPORTANT: KEEP BEFORE JSON AND GLOBAL AUTH
+// KEEP BEFORE JSON MIDDLEWARE
 // ==========================================
 
 app.post(
@@ -313,14 +312,8 @@ app.post(
 app.use(express.json());
 
 // ==========================================
-// GLOBAL AUTHENTICATION
-// ALL API REQUIRE LOGIN
-// ==========================================
-
-app.use(verifyToken, verifyCurrentUser);
-
-// ==========================================
 // HOME
+// PUBLIC
 // ==========================================
 
 app.get("/", (req, res) => {
@@ -329,6 +322,7 @@ app.get("/", (req, res) => {
 
 // ==========================================
 // GET ALL USERS
+// ADMIN ONLY
 // ==========================================
 
 app.get(
@@ -356,6 +350,7 @@ app.get(
 
 // ==========================================
 // UPDATE USER ROLE
+// ADMIN ONLY
 // ==========================================
 
 app.patch(
@@ -421,6 +416,7 @@ app.patch(
 
 // ==========================================
 // DELETE USER
+// ADMIN ONLY
 // ==========================================
 
 app.delete(
@@ -474,6 +470,7 @@ app.delete(
 
 // ==========================================
 // CREATE SERVICE
+// TECHNICIAN ONLY
 // ==========================================
 
 app.post(
@@ -521,6 +518,7 @@ app.post(
 
 // ==========================================
 // UPDATE SERVICE APPROVAL STATUS
+// ADMIN ONLY
 // ==========================================
 
 app.patch(
@@ -582,6 +580,7 @@ app.patch(
 
 // ==========================================
 // GET TECHNICIAN SERVICES
+// TECHNICIAN ONLY
 // ==========================================
 
 app.get(
@@ -610,6 +609,7 @@ app.get(
 
 // ==========================================
 // GET SINGLE SERVICE
+// PUBLIC
 // ==========================================
 
 app.get("/service/:id", async (req, res) => {
@@ -644,6 +644,7 @@ app.get("/service/:id", async (req, res) => {
 
 // ==========================================
 // DELETE SERVICE
+// TECHNICIAN ONLY
 // ==========================================
 
 app.delete(
@@ -705,7 +706,7 @@ app.delete(
 
 // ==========================================
 // TECHNICIAN UPDATE SERVICE
-// SEND FOR ADMIN APPROVAL
+// TECHNICIAN ONLY
 // ==========================================
 
 app.patch(
@@ -893,7 +894,7 @@ app.get("/services", async (req, res) => {
       .sort(sortOption)
       .toArray();
 
-    res.send(result);
+    res.status(200).send(result);
   } catch (error) {
     console.error("Get Services Error:", error);
 
@@ -906,7 +907,7 @@ app.get("/services", async (req, res) => {
 
 // ==========================================
 // CREATE BOOKING
-// PREVENT DUPLICATE ACTIVE REQUESTS
+// CUSTOMER ONLY
 // ==========================================
 
 app.post(
@@ -1010,6 +1011,7 @@ app.post(
 
 // ==========================================
 // GET CUSTOMER BOOKINGS
+// CUSTOMER ONLY
 // ==========================================
 
 app.get(
@@ -1037,7 +1039,8 @@ app.get(
 );
 
 // ==========================================
-// GET ALL BOOKINGS - ADMIN
+// GET ALL BOOKINGS
+// ADMIN ONLY
 // ==========================================
 
 app.get(
@@ -1062,6 +1065,7 @@ app.get(
 
 // ==========================================
 // GET TECHNICIAN BOOKINGS
+// TECHNICIAN ONLY
 // ==========================================
 
 app.get(
@@ -1091,6 +1095,7 @@ app.get(
 
 // ==========================================
 // UPDATE BOOKING STATUS
+// TECHNICIAN ONLY
 // ==========================================
 
 app.patch(
@@ -1242,6 +1247,7 @@ app.patch(
 
 // ==========================================
 // CUSTOMER CANCEL BOOKING
+// CUSTOMER ONLY
 // ==========================================
 
 app.delete(
@@ -1320,6 +1326,7 @@ app.delete(
 
 // ==========================================
 // GET PENDING SERVICE UPDATES
+// ADMIN ONLY
 // ==========================================
 
 app.get(
@@ -1352,6 +1359,7 @@ app.get(
 
 // ==========================================
 // ADMIN REVIEW SERVICE UPDATES
+// ADMIN ONLY
 // ==========================================
 
 app.patch(
@@ -1469,6 +1477,7 @@ app.patch(
 
 // ==========================================
 // CREATE STRIPE CHECKOUT SESSION
+// CUSTOMER ONLY
 // ==========================================
 
 app.post(
@@ -1532,7 +1541,6 @@ app.post(
         });
       }
 
-      // Reuse an existing open Checkout Session.
       if (bookingData.checkoutSessionId) {
         try {
           const existingSession =
@@ -1653,6 +1661,7 @@ app.post(
 
 // ==========================================
 // VERIFY STRIPE SESSION
+// CUSTOMER ONLY
 // ==========================================
 
 app.get(
@@ -1761,6 +1770,7 @@ app.get(
 
 // ==========================================
 // ADMIN PAYMENTS
+// ADMIN ONLY
 // ==========================================
 
 app.get(
