@@ -804,8 +804,7 @@ app.get("/services", async (req, res) => {
     const { search, category, serviceMode, sort } = req.query;
 
     const query = {
-      approvalStatus: "accepted",
-      isAvailable: true,
+    
     };
 
     if (typeof search === "string" && search.trim()) {
